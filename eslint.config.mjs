@@ -1,6 +1,7 @@
 import js from "@eslint/js";
 import { defineConfig } from "eslint/config";
 import prettier from "eslint-config-prettier/flat";
+import tseslint from "typescript-eslint";
 import globals from "globals";
 
 export default defineConfig([
@@ -10,6 +11,6 @@ export default defineConfig([
     extends: [js.configs.recommended],
     languageOptions: { globals: globals.node },
   },
-  { files: ["client.js"], languageOptions: { globals: globals.browser } },
+  { files: ["src/**/*.ts"], extends: [js.configs.recommended, tseslint.configs.recommended] },
   prettier,
 ]);

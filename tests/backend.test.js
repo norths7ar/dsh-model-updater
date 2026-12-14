@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createController } from "../index.js";
+import { createController } from "../dist/index.js";
 
 function harness({
   declared = true,

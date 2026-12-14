@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
     } = require("@deepseek-ai/dsh-client-ui-primitives");
     const ENTRY = "local-model-catalog";
     const API = "api/local-model-catalog";
-    const FIELDS = ["name", "contextWindow", "maxTokens", "input"];
+    const FIELDS: CatalogField[] = ["name", "contextWindow", "maxTokens", "input"];
     const DICTIONARIES = {
       zh: {
         title: "模型更新",
@@ -21,6 +21,22 @@ window.__ModuleLoader__.load({
         chooseProvider: "选择提供商",
         refreshProviders: "重新读取提供商",
         fetch: "获取模型",
+        offlineCheck: "离线检查",
+        checking: "正在检查…",
+        offlineTitle: "本地模型检查",
+        offlineDescription: "仅对照本机 DSH 内置目录，不访问提供商。只允许移除失效项。",
+        invalid: "配置失效",
+        invalidCount: "{count} 个模型配置失效",
+        invalidDescription: "失效项已取消勾选，确认保存后才会移除。远端未返回不等于配置失效。",
+        retainedInvalid:
+          "已选择保留：配置问题仍然存在，DSH 会拒绝保存。请取消勾选全部失效项，或放弃保存。",
+        diagnostic: "DSH 诊断",
+        invalidRemoval: "将移除的配置失效模型",
+        invalidSaveBlocked: "DSH 会拒绝包含失效项的配置。请取消勾选全部失效项，或放弃保存。",
+        missingProtocol:
+          "此提供商使用多种 API 协议。当前 DSH 内置目录缺少该型号的映射，无法确定调用协议。",
+        orphanOverride: "内置目录已不再收录此型号，移除只会清理该型号的参数覆盖。",
+        noInvalid: "未发现已知的目录冲突。这不保证模型当前在线可用。",
         fetching: "正在获取…",
         loading: "正在读取提供商…",
         emptyProviders: "尚未配置可查询的提供商。",
@@ -82,6 +98,27 @@ window.__ModuleLoader__.load({
         chooseProvider: "Select a provider",
         refreshProviders: "Reload providers",
         fetch: "Fetch models",
+        offlineCheck: "Check offline",
+        checking: "Checking…",
+        offlineTitle: "Local model check",
+        offlineDescription:
+          "This check uses the installed DSH catalog without contacting the provider. Only invalid entries can be removed.",
+        invalid: "Invalid configuration",
+        invalidCount: "{count} models with invalid configurations",
+        invalidDescription:
+          "Invalid entries are unchecked and removed only after you confirm. Absence from a remote listing alone does not make an entry invalid.",
+        retainedInvalid:
+          "Kept by your selection: the configuration issue remains and DSH will reject saving. Uncheck all invalid entries or leave without saving.",
+        diagnostic: "DSH diagnostic",
+        invalidRemoval: "Invalid configurations to remove",
+        invalidSaveBlocked:
+          "DSH rejects configurations that retain invalid entries. Uncheck all invalid entries or leave without saving.",
+        missingProtocol:
+          "This provider uses multiple API protocols. The installed DSH catalog has no mapping for this model, so DSH cannot determine which protocol to use.",
+        orphanOverride:
+          "The built-in catalog no longer lists this model. Removing it only clears its parameter overrides.",
+        noInvalid:
+          "No known catalog conflicts found. This does not guarantee that models are currently available online.",
         fetching: "Fetching…",
         loading: "Loading providers…",
         emptyProviders: "No providers are configured for discovery yet.",
@@ -196,13 +233,13 @@ window.__ModuleLoader__.load({
       @media(max-width:640px) { .dmc-fields { grid-template-columns:minmax(0,1fr); } .dmc-rowHead { gap:8px; } .dmc-details { margin-left:0; } .dmc-filters { gap:12px; } .dmc-search { width:100%; } .dmc-compareHead, .dmc-compareRow { grid-template-columns:minmax(70px,1fr) minmax(55px,1fr) minmax(65px,1fr) 60px; gap:8px; } }
     `;
 
-    function sameValue(a, b) {
+    function sameValue(a: unknown, b: unknown) {
       return JSON.stringify(a) === JSON.stringify(b);
     }
 
-    function dirtyRow(row, state) {
+    function dirtyRow(row: CatalogRow, state: CatalogState) {
       return (
-        row.kind !== "unsupported" &&
+        (row.kind !== "unsupported" || row.invalid) &&
         (state.selected.has(row.id) !== Boolean(row.current) ||
           FIELDS.some(
             (field) => !sameValue(state.drafts.get(row.id)?.[field], row.proposed?.[field]),
@@ -210,16 +247,16 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function parameterDifferences(row) {
-      return ["contextWindow", "maxTokens"].filter(
+    function parameterDifferences(row: CatalogRow) {
+      return (["contextWindow", "maxTokens"] as const).filter(
         (field) =>
           row.remote?.[field] !== undefined &&
           !sameValue(row.remote[field], row.current?.[field] ?? row.proposed?.[field]),
       );
     }
 
-    function createController(t) {
-      let state = {
+    function createController(t: CatalogTranslate) {
+      let state: CatalogState = {
         providers: [],
         provider: "",
         loaded: false,
@@ -227,6 +264,7 @@ window.__ModuleLoader__.load({
         preview: null,
         drafts: new Map(),
         selected: new Set(),
+        initialSelected: new Set(),
         search: "",
         filter: "all",
         expanded: null,
@@ -235,15 +273,16 @@ window.__ModuleLoader__.load({
         pending: null,
         confirmation: null,
       };
-      const listeners = new Set();
+      const listeners = new Set<() => void>();
       const lifetime = new AbortController();
       const send =
-        globalThis.__DSH_TRANSPORT__?.fetch ?? ((input, init) => globalThis.fetch(input, init));
-      const update = (patch) => {
+        (typeof __DSH_TRANSPORT__ === "undefined" ? undefined : __DSH_TRANSPORT__?.fetch) ??
+        ((input, init) => globalThis.fetch(input, init));
+      const update = (patch: Partial<CatalogState>) => {
         state = { ...state, ...patch };
         for (const listener of listeners) listener();
       };
-      const request = async (action, data) => {
+      const request = async <T>(action: string, data?: unknown): Promise<T> => {
         const response = await send(`${API}/${action}`, {
           method: data === undefined ? "GET" : "POST",
           ...(data === undefined
@@ -251,35 +290,61 @@ window.__ModuleLoader__.load({
             : { headers: { "content-type": "application/json" }, body: JSON.stringify(data) }),
           signal: lifetime.signal,
         });
-        const body = await response.json();
+        // These responses come from this plugin's providers/preview/apply routes.
+        const body = (await response.json()) as T & { error?: string; code?: string };
         if (!response.ok) {
           throw Object.assign(new Error(body.error || t("requestFailed")), { code: body.code });
         }
         return body;
       };
-      const cleared = () => ({
+      const cleared = (): Pick<
+        CatalogState,
+        | "preview"
+        | "drafts"
+        | "selected"
+        | "initialSelected"
+        | "expanded"
+        | "search"
+        | "filter"
+        | "confirmation"
+      > => ({
         preview: null,
         drafts: new Map(),
         selected: new Set(),
+        initialSelected: new Set(),
         expanded: null,
         search: "",
         filter: "all",
         confirmation: null,
       });
-      const edited = () => state.preview?.rows.some((row) => dirtyRow(row, state));
+      const edited = () =>
+        state.preview?.rows.some((row) =>
+          row.invalid
+            ? state.selected.has(row.id) !== state.initialSelected.has(row.id)
+            : dirtyRow(row, state),
+        );
       const changes = () => {
-        const result = { add: [], modify: [], remove: [] };
+        const result: CatalogChanges = { add: [], modify: [], remove: [] };
         for (const row of state.preview?.rows ?? []) {
-          if (row.kind === "unsupported") continue;
+          if (
+            (row.kind === "unsupported" && !row.invalid) ||
+            (state.preview?.offline && !row.invalid)
+          )
+            continue;
           if (!state.selected.has(row.id)) {
             if (row.current) result.remove.push(row);
-          } else if (!row.blockedReason && row.status !== "missing") {
+          } else if (
+            !row.invalid &&
+            !state.preview?.offline &&
+            !row.blockedReason &&
+            row.status !== "missing"
+          ) {
             if (!row.current) result.add.push(row);
             else if (
               FIELDS.some(
                 (field) =>
                   JSON.stringify(state.drafts.get(row.id)?.[field]) !==
-                  JSON.stringify(row.current[field]),
+                  JSON.stringify(row.current?.[field]),
               )
             )
               result.modify.push(row);
@@ -287,37 +352,49 @@ window.__ModuleLoader__.load({
         }
         return result;
       };
-      const guard = (action) => {
+      const guard = (action: () => void | Promise<void>) => {
         if (state.busy) return;
         if (edited()) update({ pending: action });
         else void action();
       };
-      const fail = (error) => {
+      const fail = (error: unknown) => {
         if (lifetime.signal.aborted) return;
         update({
-          error: /conflict|revision/i.test(error.code ?? "") ? t("conflict") : error.message,
+          error: /conflict|revision/i.test(
+            error instanceof Error && "code" in error ? String(error.code ?? "") : "",
+          )
+            ? t("conflict")
+            : error instanceof Error
+              ? error.message
+              : String(error),
         });
       };
-      const fetchModels = async () => {
+      const fetchModels = async (offline = false) => {
         const provider = state.providers.find((item) => item.id === state.provider);
-        if (!provider?.supported || state.busy) return;
-        update({ busy: "fetch", error: "", notice: "" });
+        if (!provider || (!offline && !provider.supported) || state.busy) return;
+        update({ busy: offline ? "offline" : "fetch", error: "", notice: "" });
         try {
-          const preview = await request("preview", { provider: provider.id });
+          const preview = await request<CatalogPreview>("preview", {
+            provider: provider.id,
+            ...(offline ? { offline: true } : {}),
+          });
+          const selected = new Set(
+            preview.rows
+              .filter(
+                (row) =>
+                  row.current &&
+                  !row.invalid &&
+                  (preview.offline ||
+                    (row.kind !== "unsupported" && (preview.partial || row.status !== "missing"))),
+              )
+              .map((row) => row.id),
+          );
           update({
             ...cleared(),
             preview,
             drafts: new Map(preview.rows.map((row) => [row.id, structuredClone(row.proposed)])),
-            selected: new Set(
-              preview.rows
-                .filter(
-                  (row) =>
-                    row.current &&
-                    row.kind !== "unsupported" &&
-                    (preview.partial || row.status !== "missing"),
-                )
-                .map((row) => row.id),
-            ),
+            selected,
+            initialSelected: new Set(selected),
           });
         } catch (error) {
           fail(error);
@@ -326,7 +403,7 @@ window.__ModuleLoader__.load({
         }
       };
       const controller = {
-        subscribe(listener) {
+        subscribe(listener: () => void) {
           listeners.add(listener);
           return () => listeners.delete(listener);
         },
@@ -336,7 +413,7 @@ window.__ModuleLoader__.load({
           if (state.busy) return;
           update({ busy: "providers", error: "" });
           try {
-            const { providers } = await request("providers");
+            const { providers } = await request<{ providers: CatalogProvider[] }>("providers");
             const provider = providers.some((item) => item.id === state.provider)
               ? state.provider
               : (providers.find((item) => item.supported)?.id ?? providers[0]?.id ?? "");
@@ -352,10 +429,11 @@ window.__ModuleLoader__.load({
             update({ busy: null });
           }
         },
-        selectProvider(provider) {
+        selectProvider(provider: string) {
           guard(() => update({ ...cleared(), provider, error: "", notice: "" }));
         },
-        fetchModels: () => guard(fetchModels),
+        fetchModels: () => guard(() => fetchModels()),
+        checkOffline: () => guard(() => fetchModels(true)),
         refreshProviders: () => guard(() => controller.loadProviders(true)),
         confirmDiscard() {
           const action = state.pending;
@@ -363,36 +441,51 @@ window.__ModuleLoader__.load({
           if (action) void action();
         },
         cancelDiscard: () => update({ pending: null }),
-        setSearch: (search) => update({ search }),
-        setFilter: (filter) => update({ filter }),
-        expand(id) {
+        setSearch: (search: string) => update({ search }),
+        setFilter: (filter: string) => update({ filter }),
+        expand(id: string) {
           const row = state.preview?.rows.find((item) => item.id === id);
           if (!row || row.kind === "unsupported") return;
           update({ expanded: state.expanded === id ? null : id });
         },
-        select(id, checked) {
+        select(id: string, checked: boolean) {
           if (state.busy) return;
           const row = state.preview?.rows.find((item) => item.id === id);
-          if (!row || row.kind === "unsupported" || (row.blockedReason && !row.current)) return;
+          if (
+            !row ||
+            (row.kind === "unsupported" && !row.invalid) ||
+            (state.preview?.offline && !row.invalid) ||
+            (row.blockedReason && !row.current)
+          )
+            return;
           const selected = new Set(state.selected);
           if (checked) selected.add(id);
           else selected.delete(id);
           update({ selected, notice: "" });
         },
-        edit(id, field, value) {
+        edit<K extends CatalogField>(id: string, field: K, value: CatalogModel[K]) {
           if (state.busy || !FIELDS.includes(field)) return;
           const row = state.preview?.rows.find((item) => item.id === id);
-          if (!row || row.kind === "unsupported" || row.blockedReason || row.status === "missing")
+          if (
+            !row ||
+            row.invalid ||
+            state.preview?.offline ||
+            row.kind === "unsupported" ||
+            row.blockedReason ||
+            row.status === "missing"
+          )
             return;
           const drafts = new Map(state.drafts);
           drafts.set(id, { ...drafts.get(id), [field]: value });
           update({ drafts, notice: "" });
         },
-        useRemote(id, field) {
+        useRemote(id: string, field: CatalogNumericField) {
           if (state.busy || !["contextWindow", "maxTokens"].includes(field)) return;
           const row = state.preview?.rows.find((item) => item.id === id);
           if (
             !row ||
+            row.invalid ||
+            state.preview?.offline ||
             row.kind === "unsupported" ||
             row.blockedReason ||
             row.status === "missing" ||
@@ -403,6 +496,10 @@ window.__ModuleLoader__.load({
         },
         save() {
           if (state.busy || !state.preview) return;
+          if (state.preview.rows.some((row) => row.invalid && state.selected.has(row.id))) {
+            update({ error: t("invalidSaveBlocked") });
+            return;
+          }
           const summary = changes();
           if (!Object.values(summary).some((rows) => rows.length)) return;
           const retained =
@@ -422,18 +519,34 @@ window.__ModuleLoader__.load({
         cancelSave: () => update({ confirmation: null }),
         async confirmSave() {
           if (state.busy || !state.preview || !state.confirmation) return;
+          if (state.preview.rows.some((row) => row.invalid && state.selected.has(row.id))) {
+            update({ confirmation: null, error: t("invalidSaveBlocked") });
+            return;
+          }
           const summary = state.confirmation;
           const models = [...summary.add, ...summary.modify].map((row) => state.drafts.get(row.id));
           const remove = summary.remove.map((row) => row.id);
           const pendingDrafts = state.drafts;
+          const pendingSelected = state.selected;
           update({ busy: "save", error: "", notice: "", confirmation: null });
           try {
-            const { preview } = await request("apply", {
+            const { preview } = await request<{ preview: CatalogPreview }>("apply", {
               token: state.preview.token,
               models,
               remove,
               restoreDefaults: summary.restoreDefaults,
             });
+            const selected = new Set(
+              preview.rows
+                .filter(
+                  (row) =>
+                    row.current &&
+                    (row.invalid
+                      ? pendingSelected.has(row.id)
+                      : preview.offline || row.kind !== "unsupported"),
+                )
+                .map((row) => row.id),
+            );
             update({
               preview,
               drafts: new Map(
@@ -446,11 +559,8 @@ window.__ModuleLoader__.load({
                   ),
                 ]),
               ),
-              selected: new Set(
-                preview.rows
-                  .filter((row) => row.current && row.kind !== "unsupported")
-                  .map((row) => row.id),
-              ),
+              selected,
+              initialSelected: new Set(selected),
               expanded: preview.rows.some((row) => row.id === state.expanded)
                 ? state.expanded
                 : null,
@@ -467,18 +577,28 @@ window.__ModuleLoader__.load({
       return controller;
     }
 
-    function complete(model) {
+    function complete(model: CatalogModel | undefined) {
       return (
-        Number.isInteger(model?.contextWindow) &&
+        typeof model?.contextWindow === "number" &&
+        Number.isInteger(model.contextWindow) &&
         model.contextWindow > 0 &&
-        Number.isInteger(model?.maxTokens) &&
+        typeof model.maxTokens === "number" &&
+        Number.isInteger(model.maxTokens) &&
         model.maxTokens > 0 &&
-        Array.isArray(model?.input) &&
+        Array.isArray(model.input) &&
         model.input.includes("text")
       );
     }
 
-    function CatalogPage({ controller, t, locale }) {
+    function CatalogPage({
+      controller,
+      t,
+      locale,
+    }: {
+      controller: ReturnType<typeof createController>;
+      t: CatalogTranslate;
+      locale: CatalogLocale;
+    }) {
       const state = React.useSyncExternalStore(controller.subscribe, controller.getSnapshot);
       React.useSyncExternalStore(
         (listener) => locale.subscribe(listener),
@@ -490,6 +610,8 @@ window.__ModuleLoader__.load({
       const busy = state.busy !== null;
       const provider = state.providers.find((item) => item.id === state.provider);
       const query = state.search.trim().toLowerCase();
+      const invalidCount = state.preview?.rows.filter((row) => row.invalid).length ?? 0;
+      const invalidRemovals = state.confirmation?.remove.filter((row) => row.invalid) ?? [];
       const rows = (state.preview?.rows ?? []).filter(
         (row) =>
           (state.filter === "all" ||
@@ -499,17 +621,23 @@ window.__ModuleLoader__.load({
               row.kind !== "unsupported" &&
               !row.blockedReason) ||
             (state.filter === "missing" && row.status === "missing") ||
+            (state.filter === "invalid" && row.invalid) ||
             (state.filter === "unsaved" && dirtyRow(row, state))) &&
           `${row.id} ${state.drafts.get(row.id)?.name ?? ""}`.toLowerCase().includes(query),
       );
-      const button = (label, onClick, props = {}) => h(Button, { onClick, ...props }, label);
-      const display = (value) => {
+      const button = (
+        label: CatalogNode,
+        onClick: import("react").MouseEventHandler<HTMLButtonElement>,
+        props: CatalogButtonProps & import("react").Attributes = {},
+      ) => h(Button, { onClick, ...props }, label);
+      const display = (value: CatalogModel[CatalogField]) => {
         if (Array.isArray(value)) return value.map((item) => t(item)).join(" / ");
         return value === undefined || value === "" ? t("unknown") : String(value);
       };
-      const editFields = (row, model) => {
+      const editFields = (row: CatalogRow, model: CatalogModel | undefined) => {
         const disabled =
           busy ||
+          Boolean(state.preview?.offline || row.invalid) ||
           Boolean(row.blockedReason) ||
           row.kind === "unsupported" ||
           row.status === "missing";
@@ -520,7 +648,7 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "dmc-fields" },
-            ...["name", "contextWindow", "maxTokens"].map((field) =>
+            ...(["name", "contextWindow", "maxTokens"] as const).map((field) =>
               h(
                 "label",
                 { key: field, className: "dmc-field" },
@@ -549,7 +677,7 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { className: "dmc-inputTypes" },
-                ...["text", "image"].map((kind) =>
+                ...(["text", "image"] as const).map((kind) =>
                   h(
                     "span",
                     { key: kind },
@@ -589,8 +717,8 @@ window.__ModuleLoader__.load({
                   { key: field, className: "dmc-compareRow" },
                   h("span", null, t(field)),
                   h("span", null, display(row.current?.[field] ?? row.proposed?.[field])),
-                  h("span", null, display(row.remote[field])),
-                  sameValue(model?.[field], row.remote[field])
+                  h("span", null, display(row.remote?.[field])),
+                  sameValue(model?.[field], row.remote?.[field])
                     ? h("span", { className: "dmc-adopted" }, t("adopted"))
                     : button(t("useRemote"), () => controller.useRemote(row.id, field), {
                         variant: "outline",
@@ -624,13 +752,13 @@ window.__ModuleLoader__.load({
                 "details",
                 {
                   className: "dmc-picker",
-                  onKeyDown: (event) => {
+                  onKeyDown: (event: import("react").KeyboardEvent<HTMLDetailsElement>) => {
                     if (event.key === "Escape") {
                       event.currentTarget.open = false;
-                      event.currentTarget.querySelector("summary").focus();
+                      event.currentTarget.querySelector("summary")!.focus();
                     }
                   },
-                  onBlur: (event) => {
+                  onBlur: (event: import("react").FocusEvent<HTMLDetailsElement>) => {
                     if (!event.currentTarget.contains(event.relatedTarget))
                       event.currentTarget.open = false;
                   },
@@ -674,7 +802,7 @@ window.__ModuleLoader__.load({
                     button(
                       item.name,
                       (event) => {
-                        event.currentTarget.closest("details").open = false;
+                        event.currentTarget.closest("details")!.open = false;
                         controller.selectProvider(item.id);
                       },
                       {
@@ -699,6 +827,14 @@ window.__ModuleLoader__.load({
                 variant: "primary",
                 disabled: busy || !provider?.supported,
               }),
+              button(
+                t(state.busy === "offline" ? "checking" : "offlineCheck"),
+                controller.checkOffline,
+                {
+                  variant: "outline",
+                  disabled: busy || !provider,
+                },
+              ),
             ),
             provider && !provider.supported && h("p", { className: "dmc-muted" }, provider.reason),
             state.error &&
@@ -708,7 +844,41 @@ window.__ModuleLoader__.load({
               ? h(
                   React.Fragment,
                   null,
-                  h("p", { className: "dmc-muted" }, `${t("source")} · ${state.preview.endpoint}`),
+                  h(
+                    "p",
+                    { className: "dmc-muted" },
+                    state.preview.offline
+                      ? t("offlineTitle")
+                      : `${t("source")} · ${state.preview.endpoint}`,
+                  ),
+                  state.preview.offline &&
+                    h("p", { className: "dmc-muted" }, t("offlineDescription")),
+                  h(
+                    "p",
+                    { className: "dmc-muted" },
+                    t("count", { count: state.preview.rows.length }),
+                  ),
+                  invalidCount > 0 &&
+                    h(
+                      "div",
+                      { className: "dmc-message", role: "status" },
+                      h("p", null, t("invalidCount", { count: invalidCount })),
+                      h("p", { className: "dmc-muted" }, t("invalidDescription")),
+                    ),
+                  state.preview.offline &&
+                    invalidCount === 0 &&
+                    h("p", { className: "dmc-muted", role: "status" }, t("noInvalid")),
+                  state.preview.diagnostic &&
+                    h(
+                      "details",
+                      { className: "dmc-message" },
+                      h("summary", null, t("diagnostic")),
+                      h(
+                        "p",
+                        { className: "dmc-muted", style: { whiteSpace: "pre-wrap" } },
+                        state.preview.diagnostic,
+                      ),
+                    ),
                   state.preview.partial && h("p", { className: "dmc-muted" }, t("partial")),
                   h(
                     "div",
@@ -724,7 +894,10 @@ window.__ModuleLoader__.load({
                     h(
                       "div",
                       { className: "dmc-tabs", role: "group", "aria-label": t("title") },
-                      ...["all", "configured", "available", "missing", "unsaved"].map((filter) =>
+                      ...(state.preview.offline
+                        ? ["all", "invalid", "unsaved"]
+                        : ["all", "configured", "available", "missing", "invalid", "unsaved"]
+                      ).map((filter) =>
                         button(t(filter), () => controller.setFilter(filter), {
                           key: filter,
                           variant: "ghost",
@@ -755,7 +928,8 @@ window.__ModuleLoader__.load({
                                 checked: state.selected.has(row.id),
                                 disabled:
                                   busy ||
-                                  row.kind === "unsupported" ||
+                                  (row.kind === "unsupported" && !row.invalid) ||
+                                  Boolean(state.preview?.offline && !row.invalid) ||
                                   Boolean(row.blockedReason && !row.current),
                                 "aria-label": t("selectModel", { name: model?.name || row.id }),
                                 label: "",
@@ -768,9 +942,17 @@ window.__ModuleLoader__.load({
                                   "div",
                                   { className: "dmc-name" },
                                   model?.name || row.id,
+                                  row.invalid &&
+                                    h(
+                                      "span",
+                                      { className: "dmc-status", "data-tone": "warning" },
+                                      t("invalid"),
+                                    ),
                                   row.kind === "unsupported" &&
+                                    !row.invalid &&
                                     h("span", { className: "dmc-status" }, t("unsupported")),
                                   row.kind !== "unsupported" &&
+                                    !row.invalid &&
                                     row.status === "missing" &&
                                     h(
                                       "span",
@@ -779,6 +961,7 @@ window.__ModuleLoader__.load({
                                     ),
                                   row.kind !== "unsupported" &&
                                     row.status !== "missing" &&
+                                    !row.invalid &&
                                     parameterDifferences(row).length > 0 &&
                                     h(
                                       "span",
@@ -801,13 +984,28 @@ window.__ModuleLoader__.load({
                                 model?.name &&
                                   model.name !== row.id &&
                                   h("div", { className: "dmc-muted" }, row.id),
+                                row.invalid &&
+                                  h(
+                                    "p",
+                                    { className: "dmc-muted" },
+                                    t(row.orphanOverride ? "orphanOverride" : "missingProtocol"),
+                                  ),
+                                row.invalid &&
+                                  state.selected.has(row.id) &&
+                                  h(
+                                    "p",
+                                    { className: "dmc-muted", role: "status" },
+                                    t("retainedInvalid"),
+                                  ),
                               ),
                               row.kind !== "unsupported" &&
                                 button(
                                   t(
                                     expanded
                                       ? "collapse"
-                                      : row.status === "missing"
+                                      : row.status === "missing" ||
+                                          row.invalid ||
+                                          state.preview?.offline
                                         ? "view"
                                         : "details",
                                   ),
@@ -872,13 +1070,46 @@ window.__ModuleLoader__.load({
               ),
             ),
           },
+          invalidRemovals.length > 0 &&
+            h(
+              "section",
+              { className: "dmc-summary" },
+              h("h3", null, `${t("invalidRemoval")} · ${invalidRemovals.length}`),
+              h(
+                "ul",
+                null,
+                ...invalidRemovals.map((row) =>
+                  h(
+                    "li",
+                    { key: row.id },
+                    state.drafts.get(row.id)?.name || row.id,
+                    state.drafts.get(row.id)?.name && state.drafts.get(row.id)?.name !== row.id
+                      ? ` (${row.id})`
+                      : "",
+                    row.invalid &&
+                      h(
+                        "p",
+                        { className: "dmc-muted" },
+                        t(row.orphanOverride ? "orphanOverride" : "missingProtocol"),
+                      ),
+                  ),
+                ),
+              ),
+            ),
           state.confirmation?.restoreDefaults
             ? h("p", null, t("restoreDescription"))
             : h(
                 "div",
                 { className: "dmc-summary" },
-                ...Object.entries(state.confirmation ?? {})
-                  .filter(([, rows]) => Array.isArray(rows) && rows.length)
+                ...Object.entries({
+                  add: state.confirmation?.add ?? [],
+                  modify: state.confirmation?.modify ?? [],
+                  remove: state.confirmation?.remove.filter((row) => !row.invalid) ?? [],
+                })
+                  .filter(
+                    (entry): entry is [string, CatalogRow[]] =>
+                      Array.isArray(entry[1]) && entry[1].length > 0,
+                  )
                   .map(([kind, rows]) =>
                     h(
                       "section",
@@ -888,7 +1119,12 @@ window.__ModuleLoader__.load({
                         "ul",
                         null,
                         ...rows.map((row) =>
-                          h("li", { key: row.id }, state.drafts.get(row.id)?.name || row.id),
+                          h(
+                            "li",
+                            { key: row.id },
+                            state.drafts.get(row.id)?.name || row.id,
+                            row.invalid && ` · ${t("invalid")}`,
+                          ),
                         ),
                       ),
                     ),
@@ -911,7 +1147,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function apply(ctx) {
+    function apply(ctx: CatalogContext) {
       ctx.effect(() => ctx.locale.register(ENTRY, DICTIONARIES), "model-catalog: translations");
       const t = ctx.locale.bind(ENTRY);
       const controller = createController(t);
@@ -938,7 +1174,8 @@ window.__ModuleLoader__.load({
             label: () => t("title"),
             locale: ENTRY,
           },
-          ({ size = 16 }) => h(IconDataOutlineRegular, { size, "aria-hidden": true }),
+          ({ size = 16 }: { size?: number }) =>
+            h(IconDataOutlineRegular, { size, "aria-hidden": true }),
         ),
       );
     }

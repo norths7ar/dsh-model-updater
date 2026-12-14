@@ -6,7 +6,7 @@ import {
   listingTarget,
   mergeModels,
   parseCatalog,
-} from "../catalog.js";
+} from "../dist/catalog.js";
 
 test("native Zen requires authentication while custom addresses stay custom", () => {
   assert.equal(
