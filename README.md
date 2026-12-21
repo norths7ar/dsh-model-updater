@@ -40,6 +40,7 @@ https://github.com/norths7ar/dsh-model-updater
 
 | 插件版本 | DSH Desktop 版本       |
 | -------- | ---------------------- |
+| 0.2.1    | 0.3.0-rc.1             |
 | 0.2.0    | 0.3.0-rc.1             |
 | 0.1.0    | 0.2.2-rc.3、0.2.2-rc.5 |
 

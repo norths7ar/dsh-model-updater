@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-updater",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "从提供商获取模型列表，对比并更新 DSH 的本地模型配置。",
